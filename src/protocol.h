@@ -6,8 +6,17 @@
 /* Longest line any program sends or accepts, including the newline. */
 #define MAX_LINE 4096
 
-/* Write all n bytes of buf to fd. Keeps writing after short writes and
- * EINTR. Never raises SIGPIPE.
+/* Longest command a client may submit (PROTOCOL.md): the journal line adds
+ * "SUBMIT <id> <timeout> <prio> " in front and must stay under MAX_LINE. */
+#define MAX_CMD 4000
+
+/* Most output bytes kept per job (64 KiB): the rest is cut. */
+#define MAX_OUTPUT 65536
+
+/* Write all n bytes of buf to the SOCKET fd. Keeps writing after short
+ * writes and EINTR. Never raises SIGPIPE.
+ * Sockets only: on a pipe or a file it fails (send() needs a socket), so
+ * use write() in a loop for out/ files and job pipes.
  * Returns 0 when every byte was sent, -1 on error. */
 int send_all(int fd, const void *buf, size_t n);
 
