@@ -19,6 +19,7 @@ enum why {
 };
 
 struct job {
+    char out_path[256]; // to store the output file path
     char id[32];
     char cmd[4000];
     int timeout;
