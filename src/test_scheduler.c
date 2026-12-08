@@ -2,12 +2,30 @@
 #include <stdio.h>
 #include <pthread.h>
 /* White-box tests: include implementation to simulate occupied slots.
- * Compile this file alone, not together with scheduler.c. */
+ * Link with policy.c and protocol.c, not scheduler.c. */
 #ifdef SCHEDULER_WHITEBOX_TEST
 #include "scheduler.c"
 #else
 #include "scheduler.h"
 #endif
+
+#include "job_manager.h"
+#include <stddef.h>
+
+/* Mock job table and recovery dependencies for scheduler tests. */
+struct job jobs[100];
+size_t job_count = 0;
+pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int set_state_locked(int index, enum state state,
+                     int code, enum why reason, int sig)
+{
+    jobs[index].state = state;
+    jobs[index].exit_code = code;
+    jobs[index].why = reason;
+    jobs[index].signal_no = sig;
+    return 0;
+}
 
 #ifdef SCHEDULER_WHITEBOX_TEST
 static void *release(void *arg)
