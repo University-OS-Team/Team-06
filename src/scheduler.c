@@ -2,6 +2,8 @@
 #include <pthread.h>
 #include "scheduler.h"
 #include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
 #include "job_manager.h"
 #include "policy.h"
 #include "protocol.h"
@@ -15,6 +17,7 @@ static Worker workers[MAX_WORKERS];
 static int worker_count = 0;
 
 static pthread_mutex_t workers_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int scheduler_add_worker(int fd, int k)
 {
@@ -122,19 +125,20 @@ static int requeue_worker_jobs(int worker_id)
 
 void scheduler_dispatch(void)
 {
-    pthread_mutex_lock(&table_lock);
-    pthread_mutex_lock(&workers_lock);
+    pthread_mutex_lock(&dispatch_lock);
 
     while (1) {
+        pthread_mutex_lock(&table_lock);
+        pthread_mutex_lock(&workers_lock);
+
         int worker_id = find_free_worker();
-
-        if (worker_id < 0)
-            break;
-
         struct job *job = policy_next(jobs, job_count);
 
-        if (job == NULL)
+        if (worker_id < 0 || job == NULL) {
+            pthread_mutex_unlock(&workers_lock);
+            pthread_mutex_unlock(&table_lock);
             break;
+        }
 
         char line[MAX_LINE];
 
@@ -142,31 +146,60 @@ void scheduler_dispatch(void)
                            "JOB %s %d %s\n",
                            job->id, job->timeout, job->cmd);
 
-        if (len < 0 || len >= (int)sizeof(line))
+        if (len < 0 || len >= (int)sizeof(line)) {
+            pthread_mutex_unlock(&workers_lock);
+            pthread_mutex_unlock(&table_lock);
             break;
+        }
 
         int job_index = (int)(job - jobs);
+        int fd = dup(workers[worker_id].fd);
+
+        if (fd < 0) {
+            pthread_mutex_unlock(&workers_lock);
+            pthread_mutex_unlock(&table_lock);
+            break;
+        }
 
         if (set_state_locked(job_index, RUNNING,
-                             0, WHY_NONE, 0) != 0)
+                             0, WHY_NONE, 0) != 0) {
+            close(fd);
+            pthread_mutex_unlock(&workers_lock);
+            pthread_mutex_unlock(&table_lock);
             break;
+        }
 
         job->worker = worker_id;
         workers[worker_id].free_slots--;
 
-        if (send_all(workers[worker_id].fd,
-                     line, (size_t)len) != 0) {
-            fprintf(stderr, "Dispatch failed for %s\n", job->id);
+        pthread_mutex_unlock(&workers_lock);
+        pthread_mutex_unlock(&table_lock);
 
-            if (requeue_worker_jobs(worker_id) != 0)
+        int sent = send_all(fd, line, (size_t)len);
+
+        if (sent != 0)
+            shutdown(fd, SHUT_RDWR);
+
+        close(fd);
+
+        if (sent != 0) {
+            fprintf(stderr, "Dispatch failed for worker %d\n",
+                    worker_id);
+
+            pthread_mutex_lock(&table_lock);
+            pthread_mutex_lock(&workers_lock);
+
+            int result = requeue_worker_jobs(worker_id);
+
+            pthread_mutex_unlock(&workers_lock);
+            pthread_mutex_unlock(&table_lock);
+
+            if (result != 0)
                 break;
-
-            continue;
         }
     }
 
-    pthread_mutex_unlock(&workers_lock);
-    pthread_mutex_unlock(&table_lock);
+    pthread_mutex_unlock(&dispatch_lock);
 }
 
 int scheduler_worker_disconnected(int worker_id)
