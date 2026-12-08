@@ -41,6 +41,20 @@ int scheduler_add_worker(int fd, int k)
     return id;
 }
 
+int scheduler_release_slot(int worker_id)
+{
+    pthread_mutex_lock(&workers_lock);
+    if (worker_id < 0 || worker_id >= worker_count ||
+        !workers[worker_id].alive ||
+        workers[worker_id].free_slots >= workers[worker_id].k) {
+        pthread_mutex_unlock(&workers_lock);
+        return -1;
+    }
+    workers[worker_id].free_slots++;
+    pthread_mutex_unlock(&workers_lock);
+    return 0;
+}
+
 void scheduler_print_workers(void)
 {
     pthread_mutex_lock(&workers_lock);
