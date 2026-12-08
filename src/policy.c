@@ -1,21 +1,43 @@
 #include "policy.h"
 
-struct job *policy_next(struct job *jobs, size_t count)
+static int effective_priority(const struct job *job, time_t now)
 {
+    double waited = difftime(now, job->submitted);
+    if (waited < 0)
+        waited = 0;
+
+    /* Cap before converting to int, even for very old jobs. */
+    double bonus = waited / AGING_SECONDS;
+    if (bonus >= MAX_PRIORITY - job->priority)
+        return MAX_PRIORITY;
+
+    return job->priority + (int)bonus;
+}
+
+struct job *policy_next_at(struct job *jobs, size_t count, time_t now)
+{
+    struct job *best = NULL;
+    int best_priority = -1;
+
     if (jobs == NULL)
         return NULL;
-
-    struct job *oldest = NULL;
 
     for (size_t i = 0; i < count; i++) {
         if (jobs[i].state != QUEUED)
             continue;
 
-        if (oldest == NULL ||
-            jobs[i].submitted < oldest->submitted) {
-            oldest = &jobs[i];
+        int priority = effective_priority(&jobs[i], now);
+        if (best == NULL || priority > best_priority ||
+            (priority == best_priority &&
+             jobs[i].submitted < best->submitted)) {
+            best = &jobs[i];
+            best_priority = priority;
         }
     }
+    return best;
+}
 
-    return oldest;
+struct job *policy_next(struct job *jobs, size_t count)
+{
+    return policy_next_at(jobs, count, time(NULL));
 }
