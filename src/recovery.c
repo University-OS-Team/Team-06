@@ -80,3 +80,59 @@ void apply_line(const char *line) {
         }
     }
 }
+
+const char* get_status_text(struct job *j) {
+    static char buf[64]; // static so it survives the function return
+    
+    switch (j->state) {
+        case QUEUED:    return "QUEUED";
+        case RUNNING:   return "RUNNING";
+        case CANCELLED: return "CANCELLED";
+        case DONE:
+            snprintf(buf, sizeof(buf), "DONE %d", j->exit_code);
+            return buf;
+        case KILLED:
+            if (j->why == WHY_TIMEOUT) {
+                return "KILLED TIMEOUT";
+            } else if (j->why == WHY_SIGNAL) {
+                snprintf(buf, sizeof(buf), "KILLED SIGNAL %d", j->signal_no);
+                return buf;
+            }
+            return "KILLED";
+    }
+    return "UNKNOWN";
+}
+
+
+void cancel_job(int job_index) {
+    extern struct job jobs[];
+    
+    if (jobs[job_index].state == QUEUED) {
+        // Just change the state, it hasn't started yet
+        set_state(job_index, CANCELLED, 0, WHY_NONE, 0);
+    } 
+    else if (jobs[job_index].state == RUNNING) {
+        // We need to tell the worker to kill it.
+        // Assuming you have a function to send messages to the worker:
+        // send_cancel_to_worker(jobs[job_index].worker, jobs[job_index].id);
+        
+        // Note: The actual state change to CANCELLED should happen
+        // when the worker replies "I killed it". 
+        // If you change it now, and the worker fails to kill it, your memory will be wrong.
+    }
+}
+
+
+void handle_worker_disconnect(int worker_fd) {
+    extern struct job jobs[];
+    extern size_t job_count;
+    
+    for (size_t i = 0; i < job_count; i++) {
+        if (jobs[i].worker == worker_fd && jobs[i].state == RUNNING) {
+            printf("Worker %d died. Requeueing job %s\n", worker_fd, jobs[i].id);
+            // We do NOT increment the exit code, we just put it back in line
+            set_state(i, QUEUED, 0, WHY_NONE, 0); 
+            jobs[i].worker = -1; // Reset the worker assignment
+        }
+    }
+}
