@@ -139,9 +139,16 @@ void scheduler_dispatch(void)
         pthread_mutex_lock(&workers_lock);
 
         int worker_id = find_free_worker();
+
+        if (worker_id < 0) {
+            pthread_mutex_unlock(&workers_lock);
+            pthread_mutex_unlock(&table_lock);
+            break;
+        }
+
         struct job *job = policy_next(jobs, job_count);
 
-        if (worker_id < 0 || job == NULL) {
+        if (job == NULL) {
             pthread_mutex_unlock(&workers_lock);
             pthread_mutex_unlock(&table_lock);
             break;

@@ -1,4 +1,5 @@
 #include "policy.h"
+#include <stdio.h>
 
 static int effective_priority(const struct job *job, time_t now)
 {
@@ -39,5 +40,24 @@ struct job *policy_next_at(struct job *jobs, size_t count, time_t now)
 
 struct job *policy_next(struct job *jobs, size_t count)
 {
-    return policy_next_at(jobs, count, time(NULL));
+    time_t now = time(NULL);
+
+    struct job *best = policy_next_at(jobs, count, now);
+
+    if (best != NULL) {
+        double waited = difftime(now, best->submitted);
+
+        if (waited < 0)
+            waited = 0;
+
+        printf("sched: pick %s prio=%d eff=%d waited=%.0fs\n",
+               best->id,
+               best->priority,
+               effective_priority(best, now),
+               waited);
+
+        fflush(stdout);
+    }
+
+    return best;
 }

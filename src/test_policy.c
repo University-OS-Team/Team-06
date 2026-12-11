@@ -54,6 +54,22 @@ int main(void)
     jobs[0] = jobs[1];
     assert(policy_next_at(jobs, 3, now) == &jobs[0]);
     puts("PASS: identical timestamps preserve table order");
+    time_t current = time(NULL);
+
+    jobs[0] = (struct job){
+        .id = "T06-1",
+        .state = QUEUED,
+        .priority = 1,
+        .submitted = current
+    };
+
+    jobs[1] = (struct job){
+        .id = "T06-2",
+        .state = QUEUED,
+        .priority = 1,
+        .submitted = current
+    };
+
     assert(policy_next(jobs, 3) == &jobs[0]);
     puts("PASS: original public API");
     puts("All priority-with-aging tests passed!");
