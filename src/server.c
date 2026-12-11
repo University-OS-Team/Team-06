@@ -5,6 +5,9 @@
 #include <limits.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <signal.h>
+#include <poll.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 
@@ -12,6 +15,77 @@
 #include "client_handler.h"
 #include "scheduler.h"
 
+
+static volatile sig_atomic_t stopping = 0;
+
+#define MAX_CONNECTIONS 1024
+
+static int connections[MAX_CONNECTIONS];
+static int active_connections = 0;
+
+static pthread_mutex_t connections_lock =
+    PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_cond_t connections_done =
+    PTHREAD_COND_INITIALIZER;
+
+static int track_connection(int fd)
+{
+    pthread_mutex_lock(&connections_lock);
+
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        if (connections[i] == -1) {
+            connections[i] = fd;
+            active_connections++;
+
+            pthread_mutex_unlock(&connections_lock);
+            return 0;
+        }
+    }
+
+    pthread_mutex_unlock(&connections_lock);
+    return -1;
+}
+
+static void close_connection(int fd)
+{
+    pthread_mutex_lock(&connections_lock);
+
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        if (connections[i] == fd) {
+            connections[i] = -1;
+            close(fd);
+            active_connections--;
+
+            pthread_cond_broadcast(&connections_done);
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&connections_lock);
+}
+
+static void drain_connections(void)
+{
+    pthread_mutex_lock(&connections_lock);
+
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        if (connections[i] >= 0)
+            shutdown(connections[i], SHUT_RDWR);
+    }
+
+    while (active_connections > 0)
+        pthread_cond_wait(&connections_done,
+                          &connections_lock);
+
+    pthread_mutex_unlock(&connections_lock);
+}
+
+static void handle_sigterm(int sig)
+{
+    (void)sig;
+    stopping = 1;
+}
 
 static void handle_worker(int fd, const char *line)
 {
@@ -76,7 +150,7 @@ static void *connection_thread(void *arg)
         }
     }
 
-    close(fd);
+    close_connection(fd);
     return NULL;
 }
 
@@ -96,6 +170,22 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Invalid port\n");
         return 1;
     }
+
+    for (int i = 0; i < MAX_CONNECTIONS; i++)
+        connections[i] = -1;
+
+    struct sigaction action = {0};
+    action.sa_handler = handle_sigterm;
+    sigemptyset(&action.sa_mask);
+
+    if (sigaction(SIGTERM, &action, NULL) < 0) {
+        perror("sigaction");
+        return 1;
+    }
+
+    sigset_t term_mask;
+    sigemptyset(&term_mask);
+    sigaddset(&term_mask, SIGTERM);
 
     int listener = socket(AF_INET, SOCK_STREAM, 0);
 
@@ -132,14 +222,46 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    int flags = fcntl(listener, F_GETFL);
+
+    if (flags < 0 ||
+        fcntl(listener, F_SETFL, flags | O_NONBLOCK) < 0) {
+        perror("fcntl");
+        close(listener);
+        return 1;
+    }
+
     printf("server: listening on port %ld\n", port);
     fflush(stdout);
 
-    while (1) {
+    while (!stopping) {
+        struct pollfd ready = {
+            .fd = listener,
+            .events = POLLIN
+        };
+
+        int rc = poll(&ready, 1, 100);
+
+        if (stopping)
+            break;
+
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+
+            perror("poll");
+            break;
+        }
+
+        if (rc == 0)
+            continue;
+
         int fd = accept(listener, NULL, NULL);
 
         if (fd < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR ||
+                errno == EAGAIN ||
+                errno == EWOULDBLOCK)
                 continue;
 
             perror("accept");
@@ -155,12 +277,28 @@ int main(int argc, char *argv[])
 
         *arg = fd;
 
-        pthread_t thread;
-
-        if (pthread_create(&thread, NULL,
-                           connection_thread, arg) != 0) {
+        if (stopping || track_connection(fd) != 0) {
             free(arg);
             close(fd);
+            continue;
+        }
+
+        pthread_t thread;
+
+        if (pthread_sigmask(SIG_BLOCK, &term_mask, NULL) != 0) {
+            free(arg);
+            close_connection(fd);
+            continue;
+        }
+
+        int created = pthread_create(&thread, NULL,
+                                     connection_thread, arg);
+
+        pthread_sigmask(SIG_UNBLOCK, &term_mask, NULL);
+
+        if (created != 0) {
+            free(arg);
+            close_connection(fd);
             continue;
         }
 
@@ -168,5 +306,13 @@ int main(int argc, char *argv[])
     }
 
     close(listener);
-    return 1;
+
+    if (stopping) {
+        printf("server: shutting down on SIGTERM\n");
+        fflush(stdout);
+    }
+
+    drain_connections();
+
+    return stopping ? 0 : 1;
 }
