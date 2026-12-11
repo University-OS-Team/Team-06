@@ -229,3 +229,91 @@ int scheduler_worker_disconnected(int worker_id)
 
     return result;
 }
+
+int scheduler_validate_result(int worker_id, const char *job_id)
+{
+    if (job_id == NULL)
+        return -1;
+
+    int result = -1;
+
+    pthread_mutex_lock(&table_lock);
+    pthread_mutex_lock(&workers_lock);
+
+    if (worker_id >= 0 &&
+        worker_id < worker_count &&
+        workers[worker_id].alive) {
+
+        for (size_t i = 0; i < job_count; i++) {
+            if (strcmp(jobs[i].id, job_id) == 0 &&
+                jobs[i].state == RUNNING &&
+                jobs[i].worker == worker_id) {
+
+                result = 0;
+                break;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&workers_lock);
+    pthread_mutex_unlock(&table_lock);
+
+    return result;
+}
+
+int scheduler_finish_job(int worker_id,
+                         const WorkerResult *result)
+{
+    if (result == NULL)
+        return -1;
+
+    if (result->state != DONE &&
+        result->state != KILLED &&
+        result->state != CANCELLED)
+        return -1;
+
+    int completed = -1;
+
+    pthread_mutex_lock(&table_lock);
+    pthread_mutex_lock(&workers_lock);
+
+    if (worker_id >= 0 &&
+        worker_id < worker_count &&
+        workers[worker_id].alive &&
+        workers[worker_id].free_slots <
+        workers[worker_id].k) {
+
+        for (size_t i = 0; i < job_count; i++) {
+            if (strcmp(jobs[i].id, result->id) != 0 ||
+                jobs[i].state != RUNNING ||
+                jobs[i].worker != worker_id)
+                continue;
+
+            if (set_state_locked(
+                    (int)i,
+                    result->state,
+                    result->exit_code,
+                    result->reason,
+                    result->signal_no) == 0) {
+
+                jobs[i].worker = -1;
+                workers[worker_id].free_slots++;
+                completed = 0;
+            }
+
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&workers_lock);
+    pthread_mutex_unlock(&table_lock);
+
+    if (completed == 0) {
+        printf("server: job finished %s\n", result->id);
+        fflush(stdout);
+
+        scheduler_dispatch();
+    }
+
+    return completed;
+}
