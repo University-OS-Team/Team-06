@@ -1,6 +1,39 @@
 #include "policy.h"
 #include <stdio.h>
 
+static SchedulingPolicy current_policy = POLICY_PRIORITY_AGING;
+
+void policy_set(SchedulingPolicy mode)
+{
+    if (mode == POLICY_FIFO ||
+        mode == POLICY_PRIORITY_AGING)
+        current_policy = mode;
+}
+
+SchedulingPolicy policy_get(void)
+{
+    return current_policy;
+}
+
+struct job *policy_fifo(struct job *jobs, size_t count)
+{
+    if (jobs == NULL)
+        return NULL;
+
+    struct job *oldest = NULL;
+
+    for (size_t i = 0; i < count; i++) {
+        if (jobs[i].state != QUEUED)
+            continue;
+
+        if (oldest == NULL ||
+            jobs[i].submitted < oldest->submitted)
+            oldest = &jobs[i];
+    }
+
+    return oldest;
+}
+
 static int effective_priority(const struct job *job, time_t now)
 {
     double waited = difftime(now, job->submitted);
@@ -42,7 +75,12 @@ struct job *policy_next(struct job *jobs, size_t count)
 {
     time_t now = time(NULL);
 
-    struct job *best = policy_next_at(jobs, count, now);
+    struct job *best;
+
+    if (current_policy == POLICY_FIFO)
+        best = policy_fifo(jobs, count);
+    else
+        best = policy_next_at(jobs, count, now);
 
     if (best != NULL) {
         double waited = difftime(now, best->submitted);

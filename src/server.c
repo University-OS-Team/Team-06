@@ -14,9 +14,11 @@
 #include "protocol.h"
 #include "client_handler.h"
 #include "scheduler.h"
+#include "policy.h"
 
 
 static volatile sig_atomic_t stopping = 0;
+static volatile sig_atomic_t requested_policy = -1;
 
 #define MAX_CONNECTIONS 1024
 
@@ -85,6 +87,43 @@ static void handle_sigterm(int sig)
 {
     (void)sig;
     stopping = 1;
+}
+
+static void handle_policy_signal(int sig)
+{
+    requested_policy = (sig == SIGUSR1)
+        ? POLICY_FIFO
+        : POLICY_PRIORITY_AGING;
+}
+
+static void apply_policy_request(void)
+{
+    sigset_t mask, previous;
+
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    sigaddset(&mask, SIGUSR2);
+
+    if (pthread_sigmask(SIG_BLOCK, &mask, &previous) != 0)
+        return;
+
+    sig_atomic_t mode = requested_policy;
+    requested_policy = -1;
+
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+
+    if (mode == -1)
+        return;
+
+    pthread_mutex_lock(&table_lock);
+    policy_set((SchedulingPolicy)mode);
+    pthread_mutex_unlock(&table_lock);
+
+    printf("sched: policy switched to %s\n",
+           mode == POLICY_FIFO
+               ? "FIFO"
+               : "PRIORITY_AGING");
+    fflush(stdout);
 }
 
 static void handle_worker(int fd, const char *line)
@@ -183,9 +222,23 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    struct sigaction policy_action = {0};
+    policy_action.sa_handler = handle_policy_signal;
+    sigemptyset(&policy_action.sa_mask);
+    sigaddset(&policy_action.sa_mask, SIGUSR1);
+    sigaddset(&policy_action.sa_mask, SIGUSR2);
+
+    if (sigaction(SIGUSR1, &policy_action, NULL) < 0 ||
+        sigaction(SIGUSR2, &policy_action, NULL) < 0) {
+        perror("sigaction policy");
+        return 1;
+    }
+
     sigset_t term_mask;
     sigemptyset(&term_mask);
     sigaddset(&term_mask, SIGTERM);
+    sigaddset(&term_mask, SIGUSR1);
+    sigaddset(&term_mask, SIGUSR2);
 
     int listener = socket(AF_INET, SOCK_STREAM, 0);
 
@@ -235,6 +288,7 @@ int main(int argc, char *argv[])
     fflush(stdout);
 
     while (!stopping) {
+        apply_policy_request();
         struct pollfd ready = {
             .fd = listener,
             .events = POLLIN
