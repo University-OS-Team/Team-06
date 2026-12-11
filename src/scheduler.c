@@ -177,8 +177,14 @@ void scheduler_dispatch(void)
 
         int sent = send_all(fd, line, (size_t)len);
 
-        if (sent != 0)
+        if (sent == 0) {
+            printf("server: job sent %.*s worker=%d\n",
+                   (int)strcspn(line + 4, " "),
+                   line + 4, worker_id);
+            fflush(stdout);
+        } else {
             shutdown(fd, SHUT_RDWR);
+        }
 
         close(fd);
 

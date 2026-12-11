@@ -91,6 +91,9 @@ static void do_submit(int fd, const char *rest)
         reply(fd, "ERR the server could not save the job");
         return;
     }
+    printf("server: job accepted %s\n", id);
+    fflush(stdout);
+
     scheduler_dispatch();               /* a worker may be free: start it now */
     reply(fd, "OK %s", id);
 }
