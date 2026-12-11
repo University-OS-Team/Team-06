@@ -89,12 +89,19 @@ void scheduler_print_workers(void)
 /* Caller must hold workers_lock. */
 static int find_free_worker(void)
 {
+    int best = -1;
+    int max_free = 0;
+
     for (int i = 0; i < worker_count; i++) {
-        if (workers[i].alive && workers[i].free_slots > 0)
-            return i;
+        if (workers[i].alive &&
+            workers[i].free_slots > max_free) {
+
+            best = i;
+            max_free = workers[i].free_slots;
+        }
     }
 
-    return -1;
+    return best;
 }
 
 /* Caller must hold table_lock and workers_lock. */
