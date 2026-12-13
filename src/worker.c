@@ -4,7 +4,59 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include "protocol.h"
+#include <sys/wait.h> // Add this at the top with your other includes
 
+// This function takes the socket fd (to send output back) and the command string
+void run_job(int fd, char *cmd) {
+    int pipefd[2];
+    if (pipe(pipefd) == -1) {
+        perror("pipe failed");
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid == -1) {
+        perror("fork failed");
+        return;
+    }
+
+    if (pid == 0) {
+        // ================= CHILD PROCESS =================
+        // 1. Create a new process group for this child
+        setpgid(0, 0);
+
+        // 2. Redirect stdout (1) to the pipe's write end
+        dup2(pipefd[1], STDOUT_FILENO);
+        
+        // 3. Redirect stderr (2) to the same pipe's write end
+        dup2(pipefd[1], STDERR_FILENO);
+
+        // 4. Close the original pipe descriptors (they are duplicated now)
+        close(pipefd[0]);
+        close(pipefd[1]);
+
+        // 5. Close the server socket so the child doesn't hold it open
+        close(fd);
+
+        // 6. Execute the command using /bin/sh -c
+        execl("/bin/sh", "sh", "-c", cmd, NULL);
+
+        // If execl fails:
+        perror("execl failed");
+        exit(1);
+    } else {
+        // ================= PARENT PROCESS =================
+        // 1. Put the child in its own process group
+        setpgid(pid, pid);
+
+        // 2. Close the write end of the pipe (the parent only reads)
+        close(pipefd[1]);
+
+        // (Next card #29 will read from pipefd[0] and waitpid(pid, ...))
+        // For now, we must close the read end so the next step can use it later.
+        close(pipefd[0]); 
+    }
+}
 int main(int argc, char *argv[]) {
     if (argc < 3) {
         printf("Usage: ./worker <host> <port> [K]\n");
