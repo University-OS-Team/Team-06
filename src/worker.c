@@ -69,15 +69,52 @@ void run_job(int fd, int job_id, char *cmd) {
         
         close(pipefd[0]);
 
-        // 4. Wait for the child and get exit status
+                // 4. Wait for the child and get exit status
         int status;
-        waitpid(pid, &status, 0);
+        int reason = 0; // 0 = normal, 1 = signaled, 2 = timeout
         
+        // We use WNOHANG to check periodically for timeout
+        int time_waited = 0;
+        pid_t wait_result = 0;
+        
+        while (time_waited < 5) { // 5 seconds timeout
+            wait_result = waitpid(pid, &status, WNOHANG);
+            
+            if (wait_result == pid) {
+                break; // Child finished on its own
+            } else if (wait_result == -1) {
+                // Error
+                break;
+            }
+            
+            sleep(1); // Wait 1 second
+            time_waited++;
+        }
+        
+        if (time_waited >= 5 && wait_result == 0) {
+            // Timeout occurred!
+            reason = 2; // WHY_TIMEOUT
+            
+            // Kill the whole process group with SIGKILL
+            kill(-pid, SIGKILL);
+            
+            // Wait for the killed process to clean up (prevent zombies)
+            waitpid(pid, &status, 0); 
+        } else if (WIFEXITED(status)) {
+            reason = 0; // Normal exit
+        } else if (WIFSIGNALED(status)) {
+            reason = 1; // Killed by signal
+        }
+
+        // Now translate the "reason" into the final result message
         char result_msg[128];
-        if (WIFEXITED(status)) {
+        
+        if (reason == 2) {
+            sprintf(result_msg, "KILLED TIMEOUT");
+        } else if (reason == 0) {
             int exit_code = WEXITSTATUS(status);
             sprintf(result_msg, "DONE %d", exit_code);
-        } else if (WIFSIGNALED(status)) {
+        } else if (reason == 1) {
             int sig = WTERMSIG(status);
             sprintf(result_msg, "KILLED SIGNAL %d", sig);
         }
