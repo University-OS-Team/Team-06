@@ -52,9 +52,39 @@ void run_job(int fd, char *cmd) {
         // 2. Close the write end of the pipe (the parent only reads)
         close(pipefd[1]);
 
-        // (Next card #29 will read from pipefd[0] and waitpid(pid, ...))
-        // For now, we must close the read end so the next step can use it later.
-        close(pipefd[0]); 
+        // 3. Read the output from the pipe (Keep first 64KB)
+        char output[65536] = {0}; 
+        size_t total_read = 0;
+        ssize_t bytes_read;
+        char buffer[4096];
+        
+        while ((bytes_read = read(pipefd[0], buffer, sizeof(buffer))) > 0) {
+            if (total_read < 65536) {
+                size_t space_left = 65536 - total_read;
+                size_t to_copy = (bytes_read < space_left) ? bytes_read : space_left;
+                memcpy(output + total_read, buffer, to_copy);
+                total_read += to_copy;
+            }
+        }
+        
+        close(pipefd[0]);
+
+        // 4. Wait for the child and get exit status
+        int status;
+        waitpid(pid, &status, 0);
+        
+        char result_msg[128];
+        if (WIFEXITED(status)) {
+            int exit_code = WEXITSTATUS(status);
+            sprintf(result_msg, "DONE %d", exit_code);
+        } else if (WIFSIGNALED(status)) {
+            int sig = WTERMSIG(status);
+            sprintf(result_msg, "KILLED SIGNAL %d", sig);
+        }
+
+        // Print it to terminal to test
+        printf("Status: %s\n", result_msg);
+        printf("Output:\n%s\n", output);
     }
 }
 int main(int argc, char *argv[]) {
