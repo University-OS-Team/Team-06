@@ -7,7 +7,7 @@
 #include <sys/wait.h> // Add this at the top with your other includes
 
 // This function takes the socket fd (to send output back) and the command string
-void run_job(int fd, char *cmd) {
+void run_job(int fd, int job_id, char *cmd) {
     int pipefd[2];
     if (pipe(pipefd) == -1) {
         perror("pipe failed");
@@ -81,10 +81,16 @@ void run_job(int fd, char *cmd) {
             int sig = WTERMSIG(status);
             sprintf(result_msg, "KILLED SIGNAL %d", sig);
         }
-
-        // Print it to terminal to test
-        printf("Status: %s\n", result_msg);
-        printf("Output:\n%s\n", output);
+        // 5. Send the result to the server based on PROTOCOL
+        // Format: RESULT <id> <status text> <len>\n<output bytes>
+        char header[256];
+        sprintf(header, "RESULT %d %s %zu\n", job_id, result_msg, total_read);
+        
+        send_all(fd, header, strlen(header));
+        
+        if (total_read > 0) {
+            send_all(fd, output, total_read);
+        }
     }
 }
 int main(int argc, char *argv[]) {
