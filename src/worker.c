@@ -6,6 +6,25 @@
 #include "protocol.h"
 #include <sys/wait.h> // Add this at the top with your other includes
 
+// Track active jobs in worker
+struct active_job {
+    int job_id;
+    pid_t pid;
+};
+struct active_job active_jobs[16];
+int num_active_jobs = 0;
+int why_cancel = 0;
+
+void cancel_job(int job_id) {
+    for (int i = 0; i < num_active_jobs; i++) {
+        if (active_jobs[i].job_id == job_id) {
+            why_cancel = 1;
+            kill(-active_jobs[i].pid, SIGKILL);
+            break;
+        }
+    }
+}
+
 // This function takes the socket fd (to send output back) and the command string
 void run_job(int fd, int job_id, char *cmd) {
     int pipefd[2];
@@ -48,6 +67,11 @@ void run_job(int fd, int job_id, char *cmd) {
         // ================= PARENT PROCESS =================
         // 1. Put the child in its own process group
         setpgid(pid, pid);
+
+        // Register this job as active
+        active_jobs[num_active_jobs].job_id = job_id;
+        active_jobs[num_active_jobs].pid = pid;
+        num_active_jobs++;
 
         // 2. Close the write end of the pipe (the parent only reads)
         close(pipefd[1]);
@@ -115,9 +139,15 @@ void run_job(int fd, int job_id, char *cmd) {
             int exit_code = WEXITSTATUS(status);
             sprintf(result_msg, "DONE %d", exit_code);
         } else if (reason == 1) {
-            int sig = WTERMSIG(status);
-            sprintf(result_msg, "KILLED SIGNAL %d", sig);
+            if (why_cancel == 1) {
+                sprintf(result_msg, "CANCELLED");
+            } else {
+                int sig = WTERMSIG(status);
+                sprintf(result_msg, "KILLED SIGNAL %d", sig);
+            }
         }
+        why_cancel = 0;
+
         // 5. Send the result to the server based on PROTOCOL
         // Format: RESULT <id> <status text> <len>\n<output bytes>
         char header[256];
@@ -128,8 +158,18 @@ void run_job(int fd, int job_id, char *cmd) {
         if (total_read > 0) {
             send_all(fd, output, total_read);
         }
+
+        // Remove from active list  <-- ADD HERE
+        for (int i = 0; i < num_active_jobs; i++) {
+            if (active_jobs[i].job_id == job_id) {
+                active_jobs[i] = active_jobs[num_active_jobs - 1];
+                num_active_jobs--;
+                break;
+            }
+        }
     }
 }
+
 int main(int argc, char *argv[]) {
     if (argc < 3) {
         printf("Usage: ./worker <host> <port> [K]\n");
@@ -168,6 +208,24 @@ int main(int argc, char *argv[]) {
     char response[256];
     recv_line(fd, response, sizeof(response));
     
+    // Main loop: listen for RUN or CANCEL
+    while (1) {
+        char line[512];
+        int n = recv_line(fd, line, sizeof(line));
+        if (n <= 0) break;
+
+        if (strncmp(line, "RUN ", 4) == 0) {
+            int id;
+            char cmd[256];
+            sscanf(line, "RUN %d %[^\n]", &id, cmd);
+            run_job(fd, id, cmd);
+        } else if (strncmp(line, "CANCEL ", 7) == 0) {
+            int id;
+            sscanf(line, "CANCEL %d", &id);
+            cancel_job(id);
+        }
+    }
+
     close(fd);
     return 0;
 }
