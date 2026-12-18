@@ -1,0 +1,35 @@
+Team 06 — Real priority-with-aging trace
+K=1; AGE_STEP=10 seconds.
+Phase 1: Priority overtaking.
+Phase 2: Old priority 0 reaches effective priority 9.
+
+sched: pick T06-1 prio=0 eff=0 waited=0s
+server: job sent T06-1 worker=0
+server: job finished T06-1
+sched: pick T06-4 prio=9 eff=9 waited=12s
+server: job sent T06-4 worker=0
+server: job finished T06-4
+sched: pick T06-2 prio=0 eff=1 waited=13s
+server: job sent T06-2 worker=0
+server: job finished T06-2
+sched: pick T06-3 prio=0 eff=1 waited=13s
+server: job sent T06-3 worker=0
+server: job finished T06-3
+sched: pick T06-5 prio=0 eff=0 waited=0s
+server: job sent T06-5 worker=0
+server: job finished T06-5
+sched: pick T06-6 prio=0 eff=9 waited=95s
+server: job sent T06-6 worker=0
+server: job finished T06-6
+sched: pick T06-7 prio=9 eff=9 waited=94s
+server: job sent T06-7 worker=0
+server: job finished T06-7
+sched: pick T06-8 prio=9 eff=9 waited=65s
+server: job sent T06-8 worker=0
+server: job finished T06-8
+sched: pick T06-9 prio=9 eff=9 waited=35s
+server: job sent T06-9 worker=0
+server: job finished T06-9
+sched: pick T06-10 prio=9 eff=9 waited=6s
+server: job sent T06-10 worker=0
+server: job finished T06-10

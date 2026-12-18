@@ -16,7 +16,8 @@ int job_status(const char *id, char *line, size_t size);
 
 /* Cancel a job.
  * Returns 0 = it is CANCELLED now (it was QUEUED or RUNNING),
- *         1 = it had already finished, -1 = unknown id. */
+ *         1 = it had already finished, -1 = unknown id,
+ *        -2 = cancellation could not be confirmed. */
 int job_cancel(const char *id);
 
 /* Get the output of a finished job. On 0, *data is a malloc'ed buffer the

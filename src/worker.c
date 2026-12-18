@@ -1,231 +1,490 @@
+#define _GNU_SOURCE
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 #include <unistd.h>
-#include <arpa/inet.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <time.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+
 #include "protocol.h"
-#include <sys/wait.h> // Add this at the top with your other includes
 
-// Track active jobs in worker
-struct active_job {
-    int job_id;
+#define MAX_LOCAL_SLOTS 128
+
+enum stop_reason { NORMAL, TIMEOUT, CANCEL };
+
+typedef struct {
+    int active, pipefd, exited, status;
     pid_t pid;
-};
-struct active_job active_jobs[16];
-int num_active_jobs = 0;
-int why_cancel = 0;
+    char id[32];
+    double deadline;
+    enum stop_reason reason;
+    size_t used;
+    char output[MAX_OUTPUT];
+} ActiveJob;
 
-void cancel_job(int job_id) {
-    for (int i = 0; i < num_active_jobs; i++) {
-        if (active_jobs[i].job_id == job_id) {
-            why_cancel = 1;
-            kill(-active_jobs[i].pid, SIGKILL);
+static volatile sig_atomic_t stopping;
+
+static void stop_worker(int sig)
+{
+    (void)sig;
+    stopping = 1;
+}
+
+static double now_seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return ts.tv_sec + ts.tv_nsec / 1000000000.0;
+}
+
+static int positive(const char *s, int limit)
+{
+    char *end;
+    errno = 0;
+
+    long n = strtol(s, &end, 10);
+
+    return (!errno && end != s && *end == '\0' &&
+            n >= 1 && n <= limit) ? (int)n : -1;
+}
+
+static void drain_output(ActiveJob *job)
+{
+    char buffer[4096];
+
+    for (int i = 0; i < 32 && job->pipefd >= 0; i++) {
+        ssize_t n = read(job->pipefd, buffer, sizeof(buffer));
+
+        if (n > 0) {
+            size_t space = sizeof(job->output) - job->used;
+            size_t copy = (size_t)n < space ? (size_t)n : space;
+
+            memcpy(job->output + job->used, buffer, copy);
+            job->used += copy;
+
+        } else if (n == 0) {
+            close(job->pipefd);
+            job->pipefd = -1;
+
+        } else if (errno != EINTR) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                close(job->pipefd);
+                job->pipefd = -1;
+            }
+
             break;
         }
     }
 }
 
-// This function takes the socket fd (to send output back) and the command string
-void run_job(int fd, int job_id, char *cmd) {
-    int pipefd[2];
-    if (pipe(pipefd) == -1) {
-        perror("pipe failed");
+static void check_exit(ActiveJob *job)
+{
+    if (job->exited)
         return;
-    }
 
-    pid_t pid = fork();
-    if (pid == -1) {
-        perror("fork failed");
-        return;
-    }
+    pid_t result = waitpid(job->pid, &job->status, WNOHANG);
 
-    if (pid == 0) {
-        // ================= CHILD PROCESS =================
-        // 1. Create a new process group for this child
-        setpgid(0, 0);
+    if (result == job->pid) {
+        job->exited = 1;
 
-        // 2. Redirect stdout (1) to the pipe's write end
-        dup2(pipefd[1], STDOUT_FILENO);
-        
-        // 3. Redirect stderr (2) to the same pipe's write end
-        dup2(pipefd[1], STDERR_FILENO);
-
-        // 4. Close the original pipe descriptors (they are duplicated now)
-        close(pipefd[0]);
-        close(pipefd[1]);
-
-        // 5. Close the server socket so the child doesn't hold it open
-        close(fd);
-
-        // 6. Execute the command using /bin/sh -c
-        execl("/bin/sh", "sh", "-c", cmd, NULL);
-
-        // If execl fails:
-        perror("execl failed");
-        exit(1);
-    } else {
-        // ================= PARENT PROCESS =================
-        // 1. Put the child in its own process group
-        setpgid(pid, pid);
-
-        // Register this job as active
-        active_jobs[num_active_jobs].job_id = job_id;
-        active_jobs[num_active_jobs].pid = pid;
-        num_active_jobs++;
-
-        // 2. Close the write end of the pipe (the parent only reads)
-        close(pipefd[1]);
-
-        // 3. Read the output from the pipe (Keep first 64KB)
-        char output[65536] = {0}; 
-        size_t total_read = 0;
-        ssize_t bytes_read;
-        char buffer[4096];
-        
-        while ((bytes_read = read(pipefd[0], buffer, sizeof(buffer))) > 0) {
-            if (total_read < 65536) {
-                size_t space_left = 65536 - total_read;
-                size_t to_copy = (bytes_read < space_left) ? bytes_read : space_left;
-                memcpy(output + total_read, buffer, to_copy);
-                total_read += to_copy;
-            }
-        }
-        
-        close(pipefd[0]);
-
-                // 4. Wait for the child and get exit status
-        int status;
-        int reason = 0; // 0 = normal, 1 = signaled, 2 = timeout
-        
-        // We use WNOHANG to check periodically for timeout
-        int time_waited = 0;
-        pid_t wait_result = 0;
-        
-        while (time_waited < 5) { // 5 seconds timeout
-            wait_result = waitpid(pid, &status, WNOHANG);
-            
-            if (wait_result == pid) {
-                break; // Child finished on its own
-            } else if (wait_result == -1) {
-                // Error
-                break;
-            }
-            
-            sleep(1); // Wait 1 second
-            time_waited++;
-        }
-        
-        if (time_waited >= 5 && wait_result == 0) {
-            // Timeout occurred!
-            reason = 2; // WHY_TIMEOUT
-            
-            // Kill the whole process group with SIGKILL
-            kill(-pid, SIGKILL);
-            
-            // Wait for the killed process to clean up (prevent zombies)
-            waitpid(pid, &status, 0); 
-        } else if (WIFEXITED(status)) {
-            reason = 0; // Normal exit
-        } else if (WIFSIGNALED(status)) {
-            reason = 1; // Killed by signal
-        }
-
-        // Now translate the "reason" into the final result message
-        char result_msg[128];
-        
-        if (reason == 2) {
-            sprintf(result_msg, "KILLED TIMEOUT");
-        } else if (reason == 0) {
-            int exit_code = WEXITSTATUS(status);
-            sprintf(result_msg, "DONE %d", exit_code);
-        } else if (reason == 1) {
-            if (why_cancel == 1) {
-                sprintf(result_msg, "CANCELLED");
-            } else {
-                int sig = WTERMSIG(status);
-                sprintf(result_msg, "KILLED SIGNAL %d", sig);
-            }
-        }
-        why_cancel = 0;
-
-        // 5. Send the result to the server based on PROTOCOL
-        // Format: RESULT <id> <status text> <len>\n<output bytes>
-        char header[256];
-        sprintf(header, "RESULT %d %s %zu\n", job_id, result_msg, total_read);
-        
-        send_all(fd, header, strlen(header));
-        
-        if (total_read > 0) {
-            send_all(fd, output, total_read);
-        }
-
-        // Remove from active list  <-- ADD HERE
-        for (int i = 0; i < num_active_jobs; i++) {
-            if (active_jobs[i].job_id == job_id) {
-                active_jobs[i] = active_jobs[num_active_jobs - 1];
-                num_active_jobs--;
-                break;
-            }
-        }
+    } else if (result < 0 && errno != EINTR) {
+        job->exited = 1;
+        job->status = 125 << 8;
     }
 }
 
-int main(int argc, char *argv[]) {
-    if (argc < 3) {
-        printf("Usage: ./worker <host> <port> [K]\n");
+static void stop_job(ActiveJob *job, enum stop_reason reason)
+{
+    check_exit(job);
+
+    if (job->exited || job->reason != NORMAL)
+        return;
+
+    if (kill(-job->pid, SIGKILL) == 0 ||
+        kill(job->pid, SIGKILL) == 0)
+        job->reason = reason;
+}
+
+static int send_packet(int fd, const void *data, size_t len)
+{
+    if (!stopping)
+        return send_all(fd, data, len);
+
+    const char *bytes = data;
+
+    /* Best-effort shutdown reporting: never block indefinitely. */
+    while (len > 0) {
+        ssize_t n = send(fd, bytes, len,
+                         MSG_DONTWAIT | MSG_NOSIGNAL);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+
+        if (n <= 0)
+            return -1;
+
+        bytes += n;
+        len -= (size_t)n;
+    }
+
+    return 0;
+}
+
+static int send_result(int fd, ActiveJob *job)
+{
+    char status[64], header[160];
+
+    if (job->reason == CANCEL)
+        strcpy(status, "CANCELLED");
+
+    else if (job->reason == TIMEOUT)
+        strcpy(status, "KILLED TIMEOUT");
+
+    else if (WIFSIGNALED(job->status))
+        snprintf(status, sizeof(status), "KILLED SIGNAL %d",
+                 WTERMSIG(job->status));
+
+    else
+        snprintf(status, sizeof(status), "DONE %d",
+                 WIFEXITED(job->status) ?
+                 WEXITSTATUS(job->status) : 125);
+
+    int n = snprintf(header, sizeof(header),
+                     "RESULT %s %s %zu\n",
+                     job->id, status, job->used);
+
+    if (n < 0 || n >= (int)sizeof(header) ||
+        send_packet(fd, header, (size_t)n) != 0)
+        return -1;
+
+    if (job->used &&
+        send_packet(fd, job->output, job->used) != 0)
+        return -1;
+
+    printf("worker: job finished %s %s\n", job->id, status);
+    fflush(stdout);
+
+    return 0;
+}
+
+static int run_job(int fd, ActiveJob *job, const char *id,
+                   int timeout, const char *cmd)
+{
+    int fds[2];
+
+    memset(job, 0, sizeof(*job));
+    strcpy(job->id, id);
+    job->pipefd = -1;
+
+    if (pipe2(fds, O_CLOEXEC) != 0)
+        goto fail;
+
+    int flags = fcntl(fds[0], F_GETFL);
+
+    if (flags < 0 ||
+        fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        goto fail;
+    }
+
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        if (setpgid(0, 0) < 0)
+            _exit(126);
+
+        int input = open("/dev/null", O_RDONLY);
+
+        if (input < 0 ||
+            dup2(input, STDIN_FILENO) < 0 ||
+            dup2(fds[1], STDOUT_FILENO) < 0 ||
+            dup2(fds[1], STDERR_FILENO) < 0)
+            _exit(126);
+
+        if (input > 2)
+            close(input);
+
+        close(fds[0]);
+
+        if (fds[1] > 2)
+            close(fds[1]);
+
+        close(fd);
+
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+
+        _exit(127);
+    }
+
+    close(fds[1]);
+
+    if (pid < 0) {
+        close(fds[0]);
+        goto fail;
+    }
+
+    setpgid(pid, pid);
+
+    job->active = 1;
+    job->pid = pid;
+    job->pipefd = fds[0];
+    job->deadline = now_seconds() + timeout;
+
+    printf("worker: job started %s\n", id);
+    fflush(stdout);
+
+    return 0;
+
+fail:
+    job->status = 125 << 8;
+
+    return send_result(fd, job);
+}
+
+static int handle_message(int fd, ActiveJob *jobs,
+                          int k, char *line)
+{
+    if (strncmp(line, "CANCEL ", 7) == 0) {
+        for (int i = 0; i < k; i++) {
+            if (jobs[i].active &&
+                strcmp(jobs[i].id, line + 7) == 0)
+                stop_job(&jobs[i], CANCEL);
+        }
+
+        return 0;
+    }
+
+    if (strncmp(line, "JOB ", 4) != 0)
+        return -1;
+
+    char *id = line + 4;
+    char *timeout_text = strchr(id, ' ');
+
+    if (!timeout_text)
+        return -1;
+
+    *timeout_text++ = '\0';
+
+    char *cmd = strchr(timeout_text, ' ');
+
+    if (!cmd)
+        return -1;
+
+    *cmd++ = '\0';
+
+    int timeout = positive(timeout_text, INT_MAX);
+
+    if (!*id ||
+        strlen(id) >= sizeof(jobs[0].id) ||
+        timeout < 0 ||
+        !*cmd ||
+        strlen(cmd) > MAX_CMD)
+        return -1;
+
+    ActiveJob *slot = NULL;
+
+    for (int i = 0; i < k; i++) {
+        if (jobs[i].active &&
+            strcmp(jobs[i].id, id) == 0)
+            return -1;
+
+        if (!jobs[i].active && !slot)
+            slot = &jobs[i];
+    }
+
+    return slot ?
+        run_job(fd, slot, id, timeout, cmd) : -1;
+}
+
+static int connect_server(const char *host, const char *port)
+{
+    struct addrinfo hints = {0}, *addresses;
+
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (getaddrinfo(host, port, &hints, &addresses) != 0)
+        return -1;
+
+    int fd = -1;
+
+    for (struct addrinfo *a = addresses; a; a = a->ai_next) {
+        fd = socket(a->ai_family,
+                    a->ai_socktype,
+                    a->ai_protocol);
+
+        if (fd < 0)
+            continue;
+
+        if (connect(fd, a->ai_addr, a->ai_addrlen) == 0)
+            break;
+
+        close(fd);
+        fd = -1;
+    }
+
+    freeaddrinfo(addresses);
+
+    return fd;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 3 || argc > 4) {
+        fprintf(stderr, "Usage: %s <host> <port> [K]\n",
+                argv[0]);
         return 1;
     }
 
-    char *host = argv[1];
-    int port = atoi(argv[2]);
-    int k = 1;
-    
-    if (argc == 4) {
-        k = atoi(argv[3]);
-    }
+    int k = argc == 4 ?
+        positive(argv[3], MAX_LOCAL_SLOTS) : 1;
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in server_addr;
-    memset(&server_addr, 0, sizeof(server_addr));
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_port = htons(port);
-    inet_pton(AF_INET, host, &server_addr.sin_addr);
+    if (k < 0 || positive(argv[2], 65535) < 0)
+        return 1;
 
-    if (connect(fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-        perror("Connection failed");
+    struct sigaction action = {0};
+
+    action.sa_handler = stop_worker;
+
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGINT, &action, NULL);
+
+    signal(SIGPIPE, SIG_IGN);
+
+    ActiveJob *jobs = calloc((size_t)k, sizeof(*jobs));
+
+    if (!jobs)
+        return 1;
+
+    int fd = connect_server(argv[1], argv[2]);
+
+    if (fd < 0) {
+        free(jobs);
         return 1;
     }
 
-    // Box 1: Prints exactly
-    printf("worker: connected to %s:%d, K=%d\n", host, port, k);
+    printf("worker: connected to %s:%s, K=%d\n",
+           argv[1], argv[2], k);
 
-    // Box 2: Sends HELLO K
-    char msg[64];
-    sprintf(msg, "HELLO %d\n", k);
-    send_all(fd, msg, strlen(msg));
+    fflush(stdout);
 
-    // Box 3: Uses recv_line from protocol.c
-    char response[256];
-    recv_line(fd, response, sizeof(response));
-    
-    // Main loop: listen for RUN or CANCEL
-    while (1) {
-        char line[512];
-        int n = recv_line(fd, line, sizeof(line));
-        if (n <= 0) break;
+    char hello[64];
 
-        if (strncmp(line, "RUN ", 4) == 0) {
-            int id;
-            char cmd[256];
-            sscanf(line, "RUN %d %[^\n]", &id, cmd);
-            run_job(fd, id, cmd);
-        } else if (strncmp(line, "CANCEL ", 7) == 0) {
-            int id;
-            sscanf(line, "CANCEL %d", &id);
-            cancel_job(id);
+    int n = snprintf(hello, sizeof(hello), "HELLO %d\n", k);
+
+    int failed = send_all(fd, hello, (size_t)n) != 0;
+
+    while (!stopping && !failed) {
+        struct pollfd ready = {
+            .fd = fd,
+            .events = POLLIN
+        };
+
+        int rc = poll(&ready, 1, 20);
+
+        if (rc < 0 && errno != EINTR)
+            break;
+
+        if (rc > 0) {
+            if (!(ready.revents & POLLIN))
+                break;
+
+            char line[MAX_LINE];
+
+            if (recv_line(fd, line, sizeof(line)) != 1 ||
+                handle_message(fd, jobs, k, line) != 0)
+                break;
+        }
+
+        for (int i = 0; i < k; i++) {
+            ActiveJob *job = &jobs[i];
+
+            if (!job->active)
+                continue;
+
+            drain_output(job);
+            check_exit(job);
+
+            if (!job->exited &&
+                now_seconds() >= job->deadline)
+                stop_job(job, TIMEOUT);
+
+            if (job->exited) {
+                drain_output(job);
+
+                if (job->pipefd >= 0)
+                    close(job->pipefd);
+
+                job->pipefd = -1;
+                job->active = 0;
+
+                if (send_result(fd, job) != 0) {
+                    failed = 1;
+                    break;
+                }
+            }
         }
     }
 
+    int report = stopping && !failed;
+
+    /* Kill all remaining children before waiting for any of them. */
+    for (int i = 0; i < k; i++) {
+        ActiveJob *job = &jobs[i];
+
+        if (!job->active)
+            continue;
+
+        check_exit(job);
+
+        if (!job->exited) {
+            kill(-job->pid, SIGKILL);
+            kill(job->pid, SIGKILL);
+        }
+    }
+
+    /* Reap, collect remaining output, and report the actual status. */
+    for (int i = 0; i < k; i++) {
+        ActiveJob *job = &jobs[i];
+
+        if (!job->active)
+            continue;
+
+        if (!job->exited) {
+            pid_t rc;
+
+            do {
+                rc = waitpid(job->pid, &job->status, 0);
+            } while (rc < 0 && errno == EINTR);
+
+            if (rc < 0)
+                job->status = 125 << 8;
+        }
+
+        drain_output(job);
+
+        if (job->pipefd >= 0)
+            close(job->pipefd);
+
+        if (report && send_result(fd, job) != 0)
+            report = 0;
+
+        job->active = 0;
+    }
+
     close(fd);
-    return 0;
+    free(jobs);
+
+    return failed ? 1 : 0;
 }

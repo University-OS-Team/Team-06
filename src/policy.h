@@ -4,14 +4,30 @@
 #include <stddef.h>
 #include "job_manager.h"
 
-#define AGING_SECONDS 10
+#define AGE_STEP 10
+#define AGING_SECONDS AGE_STEP
 #define MAX_PRIORITY 9
 
-/* Select the highest effective priority queued job; oldest wins ties.
-   Caller must hold table_lock. */
+typedef enum {
+    POLICY_FIFO,
+    POLICY_PRIORITY_AGING
+} SchedulingPolicy;
+
+/* In the running server, callers must hold table_lock
+   when reading or changing the current policy. */
+void policy_set(SchedulingPolicy mode);
+SchedulingPolicy policy_get(void);
+
+/* Select oldest queued job. Caller holds table_lock. */
+struct job *policy_fifo(struct job *jobs, size_t count);
+
+/* Select using current policy. Caller holds table_lock. */
 struct job *policy_next(struct job *jobs, size_t count);
 
-/* Same policy with an explicit clock, for deterministic tests. */
-struct job *policy_next_at(struct job *jobs, size_t count, time_t now);
+/* Priority with aging at an explicit time.
+   Caller holds table_lock. */
+struct job *policy_next_at(struct job *jobs,
+                           size_t count,
+                           time_t now);
 
 #endif

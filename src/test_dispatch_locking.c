@@ -79,11 +79,8 @@ int main(void)
 
     assert(pthread_mutex_trylock(&table_lock) == 0);
     pthread_mutex_unlock(&table_lock);
-    puts("PASS: job table accessible during send");
+    puts("PASS: shared job and worker table lock accessible during send");
 
-    assert(pthread_mutex_trylock(&workers_lock) == 0);
-    pthread_mutex_unlock(&workers_lock);
-    puts("PASS: worker table accessible during send");
 
     proceed = 1;
     pthread_cond_broadcast(&test_cond);

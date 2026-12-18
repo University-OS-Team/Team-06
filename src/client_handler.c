@@ -91,6 +91,9 @@ static void do_submit(int fd, const char *rest)
         reply(fd, "ERR the server could not save the job");
         return;
     }
+    printf("server: job accepted %s\n", id);
+    fflush(stdout);
+
     scheduler_dispatch();               /* a worker may be free: start it now */
     reply(fd, "OK %s", id);
 }
@@ -113,6 +116,8 @@ static void do_cancel(int fd, const char *id)
         reply(fd, "%s CANCELLED", id);
     else if (r == 1)
         reply(fd, "%s ALREADY FINISHED", id);
+    else if (r == -2)
+        reply(fd, "ERR cancellation could not be confirmed");
     else
         reply(fd, "%s UNKNOWN", id);
 }
