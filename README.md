@@ -1,7 +1,7 @@
 # SOC 3010 Term Project - Section 4, Team 06
 
 Job runner in C: client, server, worker.
-Team leader: Munisa
+Team leader: Aziza
 
 | Component               | Owner   |
 |-------------------------|---------|
