@@ -10,6 +10,7 @@
 #include "job_api.h"
 #include "journal.h"
 #include "recovery.h"
+#include "scheduler.h"
 
 struct job jobs[MAX_JOBS];
 size_t job_count = 0;
@@ -178,23 +179,7 @@ int job_status(const char *id, char *line, size_t size)
 
 int job_cancel(const char *id)
 {
-    pthread_mutex_lock(&table_lock);
-
-    int index = find_job(id);
-    int result = -1;
-
-    if (index >= 0) {
-        if (jobs[index].state == QUEUED) {
-            result = set_state_locked(index, CANCELLED,
-                                      0, WHY_NONE, 0);
-        } else if (jobs[index].state != RUNNING) {
-            result = 1;
-        }
-    }
-
-    pthread_mutex_unlock(&table_lock);
-
-    return result;
+    return scheduler_cancel_job(id);
 }
 
 int job_output(const char *id, char **data, size_t *len)

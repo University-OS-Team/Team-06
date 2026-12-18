@@ -28,4 +28,6 @@ int scheduler_finish_job_with_output(
         int worker_id, const WorkerResult *result,
         const char *output);
 
+int scheduler_cancel_job(const char *id);
+
 #endif

@@ -19,6 +19,10 @@ static int worker_count = 0;
 
 static pthread_mutex_t dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static pthread_cond_t job_changed =
+    PTHREAD_COND_INITIALIZER;
+
+
 int scheduler_add_worker(int fd, int k)
 {
     if (fd < 0 || k <= 0)
@@ -127,6 +131,7 @@ static int requeue_worker_jobs(int worker_id)
         }
     }
 
+    pthread_cond_broadcast(&job_changed);
     return result;
 }
 
@@ -351,6 +356,7 @@ static int finish_job(int worker_id,
                 jobs[i].worker = -1;
                 workers[worker_id].free_slots++;
                 completed = 0;
+                pthread_cond_broadcast(&job_changed);
             }
 
             break;
@@ -380,4 +386,108 @@ int scheduler_finish_job_with_output(
         const char *output)
 {
     return finish_job(worker_id, result, output, 1);
+}
+
+
+int scheduler_cancel_job(const char *id)
+{
+    if (!id)
+        return -1;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        pthread_mutex_lock(&dispatch_lock);
+        pthread_mutex_lock(&table_lock);
+
+        int index = -1;
+
+        for (size_t i = 0; i < job_count; i++) {
+            if (strcmp(jobs[i].id, id) == 0) {
+                index = (int)i;
+                break;
+            }
+        }
+
+        int result = -1;
+        int fd = -1;
+        int worker_id = -1;
+        char message[64];
+
+        if (index >= 0) {
+            if (jobs[index].state == QUEUED) {
+                result = set_state_locked(
+                    index, CANCELLED, 0, WHY_NONE, 0
+                ) == 0 ? 0 : -2;
+
+            } else if (jobs[index].state != RUNNING) {
+                result = 1;
+
+            } else {
+                result = -2;
+                worker_id = jobs[index].worker;
+
+                if (worker_id >= 0 &&
+                    worker_id < worker_count &&
+                    workers[worker_id].alive) {
+
+                    fd = dup(workers[worker_id].fd);
+
+                    snprintf(message, sizeof(message),
+                             "CANCEL %s\n", id);
+                }
+            }
+        }
+
+        pthread_mutex_unlock(&table_lock);
+
+        if (fd < 0) {
+            pthread_mutex_unlock(&dispatch_lock);
+            return result;
+        }
+
+        if (send_all(fd, message, strlen(message)) != 0)
+            shutdown(fd, SHUT_RDWR);
+
+        close(fd);
+
+        pthread_mutex_unlock(&dispatch_lock);
+
+        struct timespec deadline;
+
+        if (clock_gettime(CLOCK_REALTIME, &deadline) != 0)
+            return -2;
+
+        deadline.tv_sec += 5;
+
+        pthread_mutex_lock(&table_lock);
+
+        while (jobs[index].state == RUNNING &&
+               jobs[index].worker == worker_id) {
+
+            int rc = pthread_cond_timedwait(
+                &job_changed, &table_lock, &deadline
+            );
+
+            if (rc != 0)
+                break;
+        }
+
+        enum state current = jobs[index].state;
+        int assigned_worker = jobs[index].worker;
+
+        pthread_mutex_unlock(&table_lock);
+
+        if (current == CANCELLED)
+            return 0;
+
+        if (current == DONE || current == KILLED)
+            return 1;
+
+        if (current == RUNNING &&
+            assigned_worker == worker_id)
+            return -2;
+
+        /* Worker changed or disconnected: retry safely. */
+    }
+
+    return -2;
 }
