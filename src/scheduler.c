@@ -3,6 +3,7 @@
 #include "scheduler.h"
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include "job_manager.h"
 #include "policy.h"
@@ -260,8 +261,56 @@ int scheduler_validate_result(int worker_id, const char *job_id)
     return result;
 }
 
-int scheduler_finish_job(int worker_id,
-                         const WorkerResult *result)
+static int save_output(const struct job *job,
+                       const char *output, size_t len)
+{
+    char temporary[300];
+
+    if (len > 65536 || (len > 0 && output == NULL))
+        return -1;
+
+    int n = snprintf(temporary, sizeof(temporary),
+                     "%s.tmp", job->out_path);
+
+    if (n < 0 || n >= (int)sizeof(temporary))
+        return -1;
+
+    FILE *file = fopen(temporary, "wb");
+
+    if (!file)
+        return -1;
+
+    int ok = 1;
+
+    if (len > 0 && fwrite(output, 1, len, file) != len)
+        ok = 0;
+
+    if (fflush(file) != 0 || fsync(fileno(file)) != 0)
+        ok = 0;
+
+    if (fclose(file) != 0)
+        ok = 0;
+
+    if (!ok || rename(temporary, job->out_path) != 0) {
+        unlink(temporary);
+        return -1;
+    }
+
+    int directory = open("out", O_RDONLY | O_DIRECTORY);
+
+    if (directory < 0)
+        return -1;
+
+    int result = fsync(directory);
+    close(directory);
+
+    return result;
+}
+
+static int finish_job(int worker_id,
+                      const WorkerResult *result,
+                      const char *output,
+                      int store_output)
 {
     if (result == NULL)
         return -1;
@@ -286,6 +335,11 @@ int scheduler_finish_job(int worker_id,
                 jobs[i].state != RUNNING ||
                 jobs[i].worker != worker_id)
                 continue;
+
+            if (store_output &&
+                save_output(&jobs[i], output,
+                            result->output_len) != 0)
+                break;
 
             if (set_state_locked(
                     (int)i,
@@ -313,4 +367,17 @@ int scheduler_finish_job(int worker_id,
     }
 
     return completed;
+}
+
+int scheduler_finish_job(int worker_id,
+                         const WorkerResult *result)
+{
+    return finish_job(worker_id, result, NULL, 0);
+}
+
+int scheduler_finish_job_with_output(
+        int worker_id, const WorkerResult *result,
+        const char *output)
+{
+    return finish_job(worker_id, result, output, 1);
 }

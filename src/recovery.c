@@ -81,16 +81,34 @@ void apply_line(const char *line) {
     }
 
     if (strcmp(type, "SUBMIT") == 0) {
-        int timeout, priority;
-        if (sscanf(line, "%*s %31s %d %d", id, &timeout, &priority) == 3) {
-            strcpy(jobs[job_count].id, id);
-            jobs[job_count].timeout = timeout;
-            jobs[job_count].priority = priority;
-            jobs[job_count].state = QUEUED;
+        int timeout, priority, offset = 0;
+
+        if (job_count >= MAX_JOBS)
+            return;
+
+        if (sscanf(line, "%*s %31s %d %d%n",
+                   id, &timeout, &priority, &offset) == 3 &&
+            line[offset] == ' ' &&
+            strlen(line + offset + 1) < sizeof(jobs[0].cmd)) {
+
+            struct job *job = &jobs[job_count];
+
+            memset(job, 0, sizeof(*job));
+            strcpy(job->id, id);
+            strcpy(job->cmd, line + offset + 1);
+
+            job->timeout = timeout;
+            job->priority = priority;
+            job->state = QUEUED;
+            job->submitted = time(NULL);
+            job->worker = -1;
+
+            snprintf(job->out_path, sizeof(job->out_path),
+                     "out/%s.out", id);
+
             job_count++;
-            printf("Applied SUBMIT for %s\n", id);
         }
-    } 
+    }
     else if (strcmp(type, "STATE") == 0) {
         int st, code, why, sig;
         if (sscanf(line, "%*s %31s %d %d %d %d", id, &st, &code, &why, &sig) == 5) {

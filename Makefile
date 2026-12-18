@@ -1,7 +1,7 @@
 CC     = gcc
 CFLAGS = -Wall -pthread
 
-SERVER_SRC = src/server.c src/protocol.c src/scheduler.c src/policy.c src/recovery.c
+SERVER_SRC = src/server.c src/protocol.c src/scheduler.c src/policy.c src/recovery.c src/client_handler.c src/job_manager.c src/worker_result.c
 WORKER_SRC = src/worker.c src/protocol.c
 CLIENT_SRC = src/client.c src/protocol.c
 HEADERS    = $(wildcard src/*.h)

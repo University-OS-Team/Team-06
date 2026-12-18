@@ -24,4 +24,8 @@ int scheduler_validate_result(int worker_id, const char *job_id);
 int scheduler_finish_job(int worker_id,
                          const WorkerResult *result);
 
+int scheduler_finish_job_with_output(
+        int worker_id, const WorkerResult *result,
+        const char *output);
+
 #endif

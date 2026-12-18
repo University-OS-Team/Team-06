@@ -15,6 +15,7 @@
 #include "client_handler.h"
 #include "scheduler.h"
 #include "policy.h"
+#include "job_manager.h"
 
 
 static volatile sig_atomic_t stopping = 0;
@@ -153,13 +154,25 @@ static void handle_worker(int fd, const char *line)
     char message[MAX_LINE];
 
     while (recv_line(fd, message, sizeof(message)) == 1) {
-        /*
-         * RESULT processing will be integrated next.
-         * Until then, disconnect rather than lose job output.
-         */
-        fprintf(stderr,
-                "server: worker message not supported yet\n");
-        break;
+        WorkerResult result = {0};
+        char *output = NULL;
+
+        if (receive_worker_result(fd, message,
+                                  &result, &output) != 0) {
+            fprintf(stderr, "server: invalid worker result\n");
+            free(output);
+            break;
+        }
+
+        int completed = scheduler_finish_job_with_output(
+            worker_id, &result, output);
+
+        free(output);
+
+        if (completed != 0) {
+            fprintf(stderr, "server: job completion rejected\n");
+            break;
+        }
     }
 
     shutdown(fd, SHUT_RDWR);
@@ -284,6 +297,12 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    if (job_manager_init() != 0) {
+        fprintf(stderr, "server: job manager initialization failed\n");
+        close(listener);
+        return 1;
+    }
+
     printf("server: listening on port %ld\n", port);
     fflush(stdout);
 
@@ -367,6 +386,7 @@ int main(int argc, char *argv[])
     }
 
     drain_connections();
+    job_manager_shutdown();
 
     return stopping ? 0 : 1;
 }
