@@ -114,6 +114,31 @@ static void stop_job(ActiveJob *job, enum stop_reason reason)
         job->reason = reason;
 }
 
+static int send_packet(int fd, const void *data, size_t len)
+{
+    if (!stopping)
+        return send_all(fd, data, len);
+
+    const char *bytes = data;
+
+    /* Best-effort shutdown reporting: never block indefinitely. */
+    while (len > 0) {
+        ssize_t n = send(fd, bytes, len,
+                         MSG_DONTWAIT | MSG_NOSIGNAL);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+
+        if (n <= 0)
+            return -1;
+
+        bytes += n;
+        len -= (size_t)n;
+    }
+
+    return 0;
+}
+
 static int send_result(int fd, ActiveJob *job)
 {
     char status[64], header[160];
@@ -138,11 +163,11 @@ static int send_result(int fd, ActiveJob *job)
                      job->id, status, job->used);
 
     if (n < 0 || n >= (int)sizeof(header) ||
-        send_all(fd, header, (size_t)n) != 0)
+        send_packet(fd, header, (size_t)n) != 0)
         return -1;
 
     if (job->used &&
-        send_all(fd, job->output, job->used) != 0)
+        send_packet(fd, job->output, job->used) != 0)
         return -1;
 
     printf("worker: job finished %s %s\n", job->id, status);
@@ -412,6 +437,24 @@ int main(int argc, char **argv)
         }
     }
 
+    int report = stopping && !failed;
+
+    /* Kill all remaining children before waiting for any of them. */
+    for (int i = 0; i < k; i++) {
+        ActiveJob *job = &jobs[i];
+
+        if (!job->active)
+            continue;
+
+        check_exit(job);
+
+        if (!job->exited) {
+            kill(-job->pid, SIGKILL);
+            kill(job->pid, SIGKILL);
+        }
+    }
+
+    /* Reap, collect remaining output, and report the actual status. */
     for (int i = 0; i < k; i++) {
         ActiveJob *job = &jobs[i];
 
@@ -419,16 +462,25 @@ int main(int argc, char **argv)
             continue;
 
         if (!job->exited) {
-            kill(-job->pid, SIGKILL);
-            kill(job->pid, SIGKILL);
+            pid_t rc;
 
-            while (waitpid(job->pid, NULL, 0) < 0 &&
-                   errno == EINTR)
-                ;
+            do {
+                rc = waitpid(job->pid, &job->status, 0);
+            } while (rc < 0 && errno == EINTR);
+
+            if (rc < 0)
+                job->status = 125 << 8;
         }
+
+        drain_output(job);
 
         if (job->pipefd >= 0)
             close(job->pipefd);
+
+        if (report && send_result(fd, job) != 0)
+            report = 0;
+
+        job->active = 0;
     }
 
     close(fd);
